@@ -19,7 +19,7 @@ describe("Outlook contacts", () => {
       calls.push({ method: init.method || "GET", url, body: init.body && JSON.parse(init.body) });
       return new Response(JSON.stringify({ id: "olk-1" }), { status: init.method === "POST" ? 201 : 200 });
     });
-    const store = new Store();
+    const store = new Store(); store.localOnly = true;
     store.put("stops", "s1", stop());
     const sync = new ContactSync(store, () => "CA", () => true);
     sync.enabled = true;
@@ -37,7 +37,7 @@ describe("Outlook contacts", () => {
 
   it("flags a missing permission instead of failing quietly", async () => {
     vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ error: { message: "Access is denied." } }), { status: 403 }));
-    const store = new Store();
+    const store = new Store(); store.localOnly = true;
     store.put("stops", "s1", stop());
     const sync = new ContactSync(store, () => "CA", () => true);
     sync.enabled = true;
@@ -49,7 +49,7 @@ describe("Outlook contacts", () => {
   it("sends contacts that were never sent before, and leaves saved ones alone", async () => {
     const posts: string[] = [];
     vi.stubGlobal("fetch", async (_url: string, init: any = {}) => { posts.push(JSON.parse(init.body).givenName); return new Response(JSON.stringify({ id: "olk-" + posts.length }), { status: 201 }); });
-    const store = new Store();
+    const store = new Store(); store.localOnly = true;
     const base = stop().contacts[0];
     store.put("stops", "s1", { ...stop(), contacts: [
       { ...base, id: "old", name: "Old Timer", outlookStatus: undefined },
@@ -64,7 +64,7 @@ describe("Outlook contacts", () => {
 
   it("does nothing when turned off in Setup", async () => {
     const f = vi.fn(); vi.stubGlobal("fetch", f);
-    const store = new Store();
+    const store = new Store(); store.localOnly = true;
     store.put("stops", "s1", stop());
     const sync = new ContactSync(store, () => "CA", () => false);
     sync.enabled = true;
@@ -75,7 +75,7 @@ describe("Outlook contacts", () => {
   it("still saves contacts made before the work phone field existed", async () => {
     const calls: any[] = [];
     vi.stubGlobal("fetch", async (_u: string, init: any = {}) => { calls.push(JSON.parse(init.body)); return new Response(JSON.stringify({ id: "olk-2" }), { status: 201 }); });
-    const store = new Store();
+    const store = new Store(); store.localOnly = true;
     const old = stop(); const { workPhone: _w, ...c } = old.contacts[0];
     store.put("stops", "s1", { ...old, contacts: [c] });
     const sync = new ContactSync(store, () => "CA", () => true);

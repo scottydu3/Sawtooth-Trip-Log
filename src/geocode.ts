@@ -14,6 +14,7 @@ export class Geocoder {
 
   /** Queue every stop that could be placed on the map but isn't yet. */
   fillMissing() {
+    if (!this.store.trusted) return; // this copy may be stale; see Store.trusted
     for (const [id, s] of this.store.all("stops")) if (needsLookup(s) && !this.tried.has(id + query(s, this.stateOf(s)))) this.enqueue(id);
   }
 
@@ -32,7 +33,7 @@ export class Geocoder {
     this.running = true;
     try {
       while (this.queue.length) {
-        if (!navigator.onLine) break;
+        if (!navigator.onLine || !this.store.trusted) break;
         const id = this.queue.shift()!;
         const s = this.store.get("stops", id);
         if (!s || !needsLookup(s)) continue;

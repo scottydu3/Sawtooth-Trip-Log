@@ -104,10 +104,43 @@ describe("OneDrive store", () => {
   });
 });
 
+describe("stale device", () => {
+  it("does no background rewrites until it has merged with OneDrive", async () => {
+    // A laptop holding an October copy of a stop the phone has since updated.
+    const g = fakeGraph();
+    const fresh = emptyData();
+    fresh.stops.s1 = stop({ name: "Ace Hardware", status: "customer", updatedAt: "2026-12-01T00:00:00Z" });
+    g.file = JSON.stringify(fresh); g.etag = 1;
+    const old = emptyData();
+    old.stops.s1 = stop({ status: "new", updatedAt: "2026-10-10T00:00:00Z" });
+    localStorage.setItem("tripLog.data.v2", JSON.stringify(old));
+
+    const laptop = new Store();
+    let ran = 0;
+    laptop.whenTrusted(() => ran++);
+    expect(laptop.trusted).toBe(false); // before sign-in finishes: hands off
+    await laptop.connectRemote();
+    expect(laptop.trusted).toBe(true);
+    expect(ran).toBe(1);
+    expect(laptop.get("stops", "s1")!.status).toBe("customer");
+    expect(JSON.parse(g.file!).stops.s1.status).toBe("customer");
+  });
+
+  it("stays hands-off when its first sync fails", async () => {
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ error: { message: "down" } }), { status: 503 }));
+    const laptop = new Store();
+    let ran = 0;
+    laptop.whenTrusted(() => ran++);
+    await laptop.connectRemote();
+    expect(laptop.trusted).toBe(false);
+    expect(ran).toBe(0);
+  });
+});
+
 describe("Outlook calendar sync", () => {
   it("creates, updates, reads back and deletes events", async () => {
     const g = fakeGraph();
-    const store = new Store();
+    const store = new Store(); store.localOnly = true;
     const cal = new CalendarSync(store);
     cal.enabled = true; cal.deviceId = "d1";
     store.put("stops", "s1", stop({ contacts: [{ id: "c", name: "Dana Ruiz", role: "Owner", phone: "208-555-0142", email: "", notes: "" }] }));
@@ -141,7 +174,7 @@ describe("Outlook calendar sync", () => {
 
   it("leaves a reminder made on another device to that device", async () => {
     const g = fakeGraph();
-    const store = new Store();
+    const store = new Store(); store.localOnly = true;
     const cal = new CalendarSync(store);
     cal.enabled = true; cal.deviceId = "laptop";
     store.put("stops", "s1", stop());

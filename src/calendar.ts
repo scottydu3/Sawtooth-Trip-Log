@@ -81,7 +81,7 @@ export class CalendarSync {
    * to be written (created offline or after an error) are pushed.
    */
   async pullAll() {
-    if (!this.enabled) return;
+    if (!this.enabled || !this.store.trusted) return; // a stale copy must sync first; see Store.trusted
     const open = this.store.all("reminders").filter(([, r]) => !r.done);
     for (const [id, r] of open) {
       if (r.calStatus === "removed") continue;
