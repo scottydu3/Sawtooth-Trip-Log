@@ -5,18 +5,24 @@ vi.mock("../src/auth", () => ({ getToken: async () => "token" }));
 
 import { merge } from "../src/merge";
 import { emptyData, type Reminder, type Stop } from "../src/types";
-import { Store } from "../src/store";
+import { Store, restamp } from "../src/store";
 import { CalendarSync } from "../src/calendar";
 
 /** Minimal in-memory stand-in for the Graph endpoints the app uses. */
 function fakeGraph() {
-  const s = { file: null as string | null, etag: 0, events: new Map<string, any>(), seq: 0, calls: [] as string[] };
+  const s = { file: null as string | null, etag: 0, events: new Map<string, any>(), seq: 0, calls: [] as string[], backups: new Map<string, string>() };
   const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
     new Response(body === null ? null : JSON.stringify(body), { status, headers });
   const handle = (method: string, path: string, body: any, headers: Record<string, string>): Response => {
     s.calls.push(method + " " + path);
     if (path === "/me/drive/root:/Apps/SawtoothTripLog/trip-log.json") {
       return s.file === null ? json(404, { error: { message: "nf" } }) : json(200, { eTag: '"' + s.etag + '"', "@microsoft.graph.downloadUrl": "https://download.test/f" });
+    }
+    const bk = path.match(/^\/me\/drive\/root:\/Apps\/SawtoothTripLog\/backups(?:\/([^:]+))?(:\/content|:\/children.*)?$/);
+    if (bk) {
+      if (bk[2] === ":/content" && method === "PUT") { s.backups.set(bk[1], body); return json(201, { name: bk[1] }); }
+      if (bk[2]?.startsWith(":/children")) return s.backups.size ? json(200, { value: [...s.backups.keys()].map((n) => ({ name: n, "@microsoft.graph.downloadUrl": "https://download.test/b/" + n })) }) : json(404, { error: { message: "nf" } });
+      return s.backups.has(bk[1]) ? json(200, { name: bk[1] }) : json(404, { error: { message: "nf" } });
     }
     if (path.endsWith("trip-log.json:/content")) {
       if (headers["If-Match"] && headers["If-Match"] !== '"' + s.etag + '"') return json(412, { error: { message: "precondition" } });
@@ -50,6 +56,7 @@ function fakeGraph() {
   };
   vi.stubGlobal("fetch", async (url: string, init: any = {}) => {
     if (url === "https://download.test/f") return new Response(s.file, { status: 200 });
+    if (url.startsWith("https://download.test/b/")) return new Response(s.backups.get(url.slice(24)) ?? null, { status: 200 });
     const path = url.replace("https://graph.microsoft.com/v1.0", "");
     return handle(init.method || "GET", path, init.body, init.headers || {});
   });
@@ -134,6 +141,66 @@ describe("stale device", () => {
     await laptop.connectRemote();
     expect(laptop.trusted).toBe(false);
     expect(ran).toBe(0);
+  });
+});
+
+describe("backups", () => {
+  it("keeps one copy of the OneDrive file per day and restores it over newer, wrong edits", async () => {
+    const g = fakeGraph();
+    const good = emptyData();
+    good.stops.s1 = stop({ status: "customer", contacts: [{ id: "c1", name: "Dana Ruiz", role: "", phone: "", email: "", notes: "" }], updatedAt: "2026-12-21T00:00:00Z" });
+    good.tombstones["stops/gone"] = "2026-10-12T00:00:00Z";
+    g.file = JSON.stringify(good); g.etag = 1;
+
+    const phone = new Store();
+    await phone.connectRemote();
+    expect(g.backups.size).toBe(1);
+    const [name] = [...g.backups.keys()];
+    expect(name).toMatch(/^trip-log-\d{4}-\d{2}-\d{2}\.json$/);
+    await phone.pull();
+    expect(g.backups.size).toBe(1); // once a day
+
+    // Something then overwrites the stop with old data dated later, and brings back a deleted one.
+    phone.put("stops", "s1", stop({ status: "new" }));
+    phone.put("stops", "gone", stop({ name: "Deleted in October" }));
+    phone.put("stops", "s9", stop({ name: "Added today" }));
+    await phone.push();
+
+    const list = await phone.listBackups();
+    expect(list[0].name).toBe(name);
+    await phone.restore(await phone.readBackup(list[0]));
+    await phone.push();
+    const saved = JSON.parse(g.file!);
+    expect(saved.stops.s1.status).toBe("customer");
+    expect(saved.stops.s1.contacts[0].name).toBe("Dana Ruiz");
+    expect(saved.stops.gone).toBeUndefined();
+    expect(saved.stops.s9.name).toBe("Added today"); // newer additions stay
+    expect([...g.backups.keys()].some((n) => n.includes("before-restore"))).toBe(true);
+  });
+
+  it("restamp dates every record and delete with the same time", () => {
+    const d = emptyData();
+    d.stops.a = stop(); d.tombstones["stops/b"] = "2026-01-01T00:00:00Z";
+    const r = restamp(d, "2027-01-01T00:00:00.000Z");
+    expect(r.stops.a.updatedAt).toBe("2027-01-01T00:00:00.000Z");
+    expect(r.tombstones["stops/b"]).toBe("2027-01-01T00:00:00.000Z");
+    expect(d.stops.a.updatedAt).toBe("2026-10-06T00:00:00Z"); // original untouched
+  });
+});
+
+describe("edit guard", () => {
+  it("holds edits on an old copy until it has synced, but never offline", async () => {
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ error: { message: "down" } }), { status: 503 }));
+    localStorage.setItem("tripLog.lastSync", JSON.stringify("2026-10-01T00:00:00Z"));
+    const laptop = new Store();
+    await laptop.connectRemote();
+    expect(laptop.editBlocked).toBe(true);
+    const online = vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+    expect(laptop.editBlocked).toBe(false);
+    online.mockRestore();
+
+    localStorage.setItem("tripLog.lastSync", JSON.stringify(new Date().toISOString()));
+    expect(laptop.editBlocked).toBe(false); // synced recently: fine to edit while it retries
   });
 });
 

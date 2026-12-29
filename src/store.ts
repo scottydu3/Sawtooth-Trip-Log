@@ -8,6 +8,26 @@ const DIRTY_KEY = "tripLog.dirty.v2";
 // A plain file in the user's own OneDrive: Apps/SawtoothTripLog/trip-log.json
 const ITEM = "/me/drive/root:/Apps/SawtoothTripLog/trip-log.json";
 const FILE = ITEM + ":/content";
+// One copy of the OneDrive file per day, taken the first time any device syncs that day.
+const BACKUPS = "/me/drive/root:/Apps/SawtoothTripLog/backups";
+const BACKUP_DAY_KEY = "tripLog.backupDay";
+const LAST_SYNC_KEY = "tripLog.lastSync";
+/** A copy this old that hasn't synced yet this session isn't edited while online (see Store.editBlocked). */
+const STALE_MS = 24 * 3600 * 1000;
+
+export interface Backup { name: string; label: string; url: string }
+
+const localDay = (d = new Date()) => d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+
+/** Every record and delete in d, dated now, so a merge on any device takes them over newer edits. */
+export function restamp(d: Data, now = new Date().toISOString()): Data {
+  const out = emptyData();
+  for (const col of ["trips", "stops", "reminders"] as ColName[]) {
+    for (const [id, r] of Object.entries(d[col] || {})) (out[col] as Record<string, unknown>)[id] = { ...r, updatedAt: now };
+  }
+  for (const k of Object.keys(d.tombstones || {})) out.tombstones[k] = now;
+  return out;
+}
 
 export type SyncState = "local" | "syncing" | "synced" | "offline" | "error";
 
@@ -49,6 +69,69 @@ export class Store {
   localOnly = false;
   /** Run fn once this device has synced this session (right away if it already has). */
   whenTrusted(fn: () => void) { if (this.trusted) fn(); else this.firstSync.add(fn); }
+
+  /** When this device last merged with OneDrive (any session). */
+  get lastSync(): string | null { return readLocal<string | null>(LAST_SYNC_KEY, null); }
+  /**
+   * Hand edits made on an old copy are dated now, so they'd beat newer edits to the same stop made
+   * elsewhere. While online with a copy over a day old, wait for the sync. Offline edits (in the field,
+   * on a copy that synced recently) are always allowed.
+   */
+  get editBlocked(): boolean {
+    if (this.trusted || !this.remote || !navigator.onLine) return false;
+    const last = this.lastSync;
+    return !last || Date.now() - new Date(last).getTime() > STALE_MS;
+  }
+
+  /**
+   * Put a backup back: its records and deletes win over whatever is here now, and anything
+   * created since the backup is kept. The current state is saved as a backup first.
+   */
+  async restore(d: Partial<Data>) {
+    if (this.remote) {
+      const t = new Date();
+      await this.saveBackup("trip-log-" + localDay(t) + "-before-restore-" + String(t.getHours()).padStart(2, "0") + String(t.getMinutes()).padStart(2, "0") + ".json", this.data).catch(() => undefined);
+    }
+    this.data = merge(this.data, restamp({ ...emptyData(), ...d }));
+    this.changed();
+  }
+
+  /** Daily backups in OneDrive, newest first. */
+  async listBackups(): Promise<Backup[]> {
+    try {
+      const r = await graph<{ value: { name: string; "@microsoft.graph.downloadUrl": string }[] }>(BACKUPS + ":/children?$top=200");
+      return r.data.value
+        .filter((f) => /^trip-log-\d{4}-\d{2}-\d{2}.*\.json$/.test(f.name))
+        .sort((a, b) => b.name.localeCompare(a.name))
+        .map((f) => ({ name: f.name, url: f["@microsoft.graph.downloadUrl"], label: backupLabel(f.name) }));
+    } catch (e) {
+      if (e instanceof GraphError && e.status === 404) return [];
+      throw e;
+    }
+  }
+
+  async readBackup(b: Backup): Promise<Data> {
+    const res = await fetch(b.url);
+    if (!res.ok) throw new Error("Couldn't download that backup (" + res.status + ")");
+    return { ...emptyData(), ...((await res.json()) as Partial<Data>) };
+  }
+
+  private async saveBackup(name: string, d: Data) {
+    await graph(BACKUPS + "/" + name + ":/content", { method: "PUT", body: JSON.stringify(d), raw: true, headers: { "Content-Type": "application/json" } });
+  }
+
+  /** First sync of the day on this device: keep a copy of the OneDrive file as it stood, unless another device already did. */
+  private async dailyBackup(remote: Data) {
+    const day = localDay();
+    if (readLocal<string>(BACKUP_DAY_KEY, "") === day) return;
+    const name = "trip-log-" + day + ".json";
+    try {
+      try { await graph(BACKUPS + "/" + name); writeLocal(BACKUP_DAY_KEY, day); return; }
+      catch (e) { if (!(e instanceof GraphError && e.status === 404)) return; }
+      await this.saveBackup(name, remote);
+      writeLocal(BACKUP_DAY_KEY, day);
+    } catch { /* try again next sync */ }
+  }
 
   onChange(fn: () => void) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
   private emit() { this.listeners.forEach((f) => f()); }
@@ -104,6 +187,7 @@ export class Store {
     try {
       const r = await this.fetchRemote();
       if (r) {
+        await this.dailyBackup(r.data);
         const merged = merge(this.data, r.data);
         const needPush = this.dirty || !sameData(merged, r.data);
         this.etag = r.etag; writeLocal(ETAG_KEY, r.etag);
@@ -166,6 +250,7 @@ export class Store {
   }
 
   private markSynced() {
+    writeLocal(LAST_SYNC_KEY, new Date().toISOString());
     if (this.syncedThisSession) return;
     this.syncedThisSession = true;
     const fns = [...this.firstSync]; this.firstSync.clear();
@@ -179,4 +264,11 @@ export class Store {
     this.lastError = e instanceof Error ? e.message : String(e);
     this.setSync(navigator.onLine ? "error" : "offline");
   }
+}
+
+function backupLabel(name: string): string {
+  const m = name.match(/^trip-log-(\d{4})-(\d{2})-(\d{2})(-before-restore-(\d{2})(\d{2}))?\.json$/);
+  if (!m) return name;
+  const day = new Date(+m[1], +m[2] - 1, +m[3]).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+  return m[4] ? day + ", before a restore at " + (+m[5] % 12 || 12) + ":" + m[6] + (+m[5] < 12 ? " AM" : " PM") : day;
 }
