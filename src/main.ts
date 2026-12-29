@@ -1,7 +1,7 @@
 import "./styles.css";
 import { registerSW } from "virtual:pwa-register";
 import { authConfigured, currentAccount, initAuth, reconnect, ReconnectNeeded, signIn, signOut } from "./auth";
-import { Store } from "./store";
+import { Store, type Backup } from "./store";
 import { CalendarSync } from "./calendar";
 import type { Contact, Data, Reminder, Status, Stop, Trip } from "./types";
 import { StopMap, CATEGORY, CATEGORY_COLOR, CATEGORY_LABEL, CATEGORY_OUTLINE, type Category } from "./map";
@@ -30,7 +30,7 @@ const contactSync = new ContactSync(store, stateOfStop, contactsOn);
 const outlookPending = () => (contactSync.enabled && contactsOn() ? { outlookStatus: "pending" as const } : {});
 const stopMap = new StopMap(document.getElementById("mapWrap")!, (id) => go({ view: "stop", id, from: "map" }), (id, lat, lng) => {
   const s = store.get("stops", id);
-  if (s) store.put("stops", id, { ...s, lat: +lat.toFixed(6), lng: +lng.toFixed(6), geo: "manual" });
+  if (s && canEdit()) store.put("stops", id, { ...s, lat: +lat.toFixed(6), lng: +lng.toFixed(6), geo: "manual" });
 });
 let ready = false;
 let needsSignIn = false;
@@ -52,6 +52,17 @@ const today = () => { const d = new Date(); return d.getFullYear() + "-" + p2(d.
 const fmtDay = (s?: string) => { if (!s) return ""; const d = new Date(s + "T12:00:00"); return isNaN(+d) ? s : d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }); };
 const fmtWhen = (iso: string) => { const d = new Date(iso); return isNaN(+d) ? "" : d.toLocaleString(undefined, { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }); };
 const toLocalInput = (d: Date) => d.getFullYear() + "-" + p2(d.getMonth() + 1) + "-" + p2(d.getDate()) + "T" + p2(d.getHours()) + ":" + p2(d.getMinutes());
+
+/** False (with a message) while an old copy on this device is still getting the latest from OneDrive. */
+function canEdit(): boolean {
+  if (!store.editBlocked) return true;
+  toast("Getting your latest data from OneDrive first. Try again in a moment.");
+  if (store.sync === "error" || store.sync === "local") void store.pull();
+  return false;
+}
+const EDIT_ACTS = new Set(["newTrip", "editTrip", "newStop", "bulkStops", "editStop", "setStatus", "newContact", "editContact", "delContact", "addNote", "delNote", "newRem", "editRem", "delRem", "toggleRem", "delStop", "delTrip", "delPhoto", "restoreBackup"]);
+let backups: Backup[] | null = null;
+let backupsMsg = "";
 
 function toast(msg: string) {
   const r = $("#toastRoot");
@@ -122,7 +133,8 @@ function render() {
   const selPos = focusId ? active!.selectionStart : null;
   const draft = document.getElementById("noteText") as HTMLTextAreaElement | null;
   const draftVal = draft ? draft.value : "";
-  $("#app").innerHTML = (needsReconnect() && v !== "map" ? '<div class="banner">Microsoft wants you to confirm your sign-in before the app can sync again. Your changes are safe on this phone. <div class="actions" style="margin-top:8px"><button class="btn primary sm" data-act="reconnect">Reconnect</button></div></div>' : "") + parts[1];
+  $("#app").innerHTML = (store.editBlocked && !needsReconnect() && v !== "map" ? '<div class="banner">Getting your latest data from OneDrive' + (store.lastSync ? " (this device last synced " + esc(fmtWhen(store.lastSync)) + ")" : "") + '. You can make changes once it has synced.' + (store.sync === "error" ? '<div class="actions" style="margin-top:8px"><button class="btn primary sm" data-act="syncNow">Try again</button></div>' : "") + "</div>" : "") +
+    (needsReconnect() && v !== "map" ? '<div class="banner">Microsoft wants you to confirm your sign-in before the app can sync again. Your changes are safe on this phone. <div class="actions" style="margin-top:8px"><button class="btn primary sm" data-act="reconnect">Reconnect</button></div></div>' : "") + parts[1];
   const newDraft = document.getElementById("noteText") as HTMLTextAreaElement | null;
   if (draftVal && newDraft) newDraft.value = draftVal;
   if (focusId) {
@@ -327,6 +339,13 @@ function viewSettings(): [string, string] {
     (contactSync.notPermitted ? '<p class="hint" style="color:var(--bad)">Microsoft hasn\'t allowed the app to save contacts yet. An admin needs to add the Contacts.ReadWrite permission to the app registration and grant consent.</p>' : "") +
     '<p class="hint">To have them show up in your phone\'s contacts on their own: on iPhone open Settings › Apps › Contacts › Contacts Accounts (older iPhones: Settings › Contacts › Accounts), tap your work account, and turn on Contacts. If your work email is only in the Outlook app, open Outlook › Settings › your account and turn on <strong>Save contacts</strong>. Each contact also has a <strong>Save to phone</strong> button.</p></div>';
   html += '<div class="section-h"><h2>Export and backup</h2></div><div class="card"><p style="margin:0">Download every stop as a spreadsheet, or a full backup you can import later.</p><div class="actions"><button class="btn" data-act="export">Spreadsheet (CSV)</button><button class="btn" data-act="backup">Backup file</button><label class="btn" for="importFile">Import backup</label><input id="importFile" type="file" accept=".json,application/json" hidden></div></div>';
+  if (acct) {
+    html += '<div class="section-h"><h2>Daily backups</h2></div><div class="card"><p style="margin:0">Each day the app keeps a copy of your data in OneDrive (Apps › SawtoothTripLog › backups). Restoring one puts every trip, stop, contact and note back the way it was that day. Anything added since stays, and your current data is backed up first.</p>';
+    if (backups === null) html += '<div class="actions"><button class="btn" data-act="showBackups">Show backups</button></div>' + (backupsMsg ? '<p class="hint">' + esc(backupsMsg) + "</p>" : "");
+    else if (!backups.length) html += '<p class="hint">No backups yet. The first one is made the next time the app syncs.</p>';
+    else html += '<div class="list" style="margin-top:10px">' + backups.slice(0, 60).map((b) => '<div class="row" style="cursor:default"><span class="grow"><div class="t">' + esc(b.label) + '</div></span><button class="btn sm' + (armed === "backup:" + b.name ? " danger arm" : "") + '" data-act="restoreBackup" data-v="' + esc(b.name) + '">' + (armed === "backup:" + b.name ? "Tap again to restore" : "Restore") + "</button></div>").join("") + "</div>";
+    html += "</div>";
+  }
   html += '<div class="section-h"><h2>Install on your phone</h2></div><div class="card"><p style="margin:0"><strong>iPhone:</strong> open this page in Safari, tap Share, then Add to Home Screen.<br><strong>Android:</strong> open it in Chrome, tap the menu, then Install app.</p></div>';
   return [hdr, html];
 }
@@ -592,9 +611,10 @@ function importBackup(file: File) {
   file.text().then((txt) => {
     const j = JSON.parse(txt) as Partial<Data>;
     if (!j || typeof j !== "object" || !j.trips || !j.stops) throw new Error("bad file");
-    store.replaceAll({ schema: 1, trips: j.trips, stops: j.stops, reminders: j.reminders || {}, tombstones: j.tombstones || {} });
-    toast("Imported " + Object.keys(j.stops).length + " stops");
-    if (cal.enabled) void cal.pullAll();
+    return store.restore({ schema: 1, trips: j.trips, stops: j.stops, reminders: j.reminders || {}, tombstones: j.tombstones || {} }).then(() => {
+      toast("Imported " + Object.keys(j.stops!).length + " stops");
+      if (cal.enabled) void cal.pullAll();
+    });
   }).catch(() => toast("That file isn't a Trip Log backup."));
 }
 
@@ -606,6 +626,7 @@ document.addEventListener("click", async (e) => {
   const id = el.dataset.id!;
   if (el.tagName === "A" && a !== "openStop") return;
   if (a === "openStop" && el.tagName === "A") e.preventDefault();
+  if (EDIT_ACTS.has(a) && !canEdit()) return;
   switch (a) {
     case "tab": tab(el.dataset.v as View); break;
     case "back": back(); break;
@@ -666,6 +687,25 @@ document.addEventListener("click", async (e) => {
     case "sort": ui.sort = el.dataset.v === "name" ? "name" : "date"; pref("tripLog.sort", ui.sort); render(); break;
     case "remFilter": ui.remFilter = el.dataset.v!; render(); break;
     case "export": exportCsv(); break;
+    case "showBackups":
+      backupsMsg = "Loading…"; render();
+      try { backups = await store.listBackups(); backupsMsg = ""; } catch { backupsMsg = "Couldn't load backups. Check your connection and try again."; }
+      render(); break;
+    case "restoreBackup": {
+      const name = el.dataset.v!;
+      if (armed !== "backup:" + name) { armed = "backup:" + name; render(); break; }
+      armed = null;
+      const b = backups?.find((x) => x.name === name);
+      if (!b) break;
+      toast("Restoring…");
+      try {
+        await store.restore(await store.readBackup(b));
+        backups = null;
+        toast("Restored " + b.label);
+        if (cal.enabled) void cal.pullAll();
+      } catch { toast("Couldn't restore that backup. Check your connection and try again."); }
+      render(); break;
+    }
     case "backup": download("trip-log-backup-" + today() + ".json", JSON.stringify(store.data, null, 1), "application/json"); break;
     case "copy": { const v = el.dataset.v!; try { await navigator.clipboard.writeText(v); toast("Copied"); } catch { toast(v); } break; }
     case "delStop": {
@@ -712,6 +752,7 @@ document.addEventListener("change", (e) => {
   const t = e.target as HTMLInputElement;
   if (t.id === "contactsToOutlook") { pref("tripLog.contactsToOutlook", t.checked ? "on" : "off"); if (t.checked) void contactSync.pushPending(); }
   if (t.id === "f_remOn") { document.getElementById("remFields")!.hidden = !t.checked; if (t.checked) document.getElementById("f_remTitle")?.focus(); }
+  if ((t.id === "importFile" || t.id === "photoInput") && t.files?.length && !canEdit()) { t.value = ""; return; }
   if (t.id === "importFile" && t.files?.[0]) importBackup(t.files[0]);
   if (t.id === "photoInput" && t.files?.length) {
     const sid = t.dataset.id!;
