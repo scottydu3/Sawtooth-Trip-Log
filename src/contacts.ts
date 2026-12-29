@@ -64,7 +64,7 @@ export class ContactSync {
   /** Save contacts added offline, ones that failed before (e.g. before the permission was granted),
    *  and ones never sent at all (added before this feature, or while it was off). */
   async pushPending() {
-    if (!this.enabled || !this.isOn()) return;
+    if (!this.enabled || !this.isOn() || !this.store.trusted) return; // a stale copy must sync first; see Store.trusted
     for (const [sid, s] of this.store.all("stops")) {
       for (const c of s.contacts || []) if (c.outlookStatus === "pending" || c.outlookStatus === "error" || (!c.outlookStatus && !c.outlookId)) await this.push(sid, c.id);
     }

@@ -19,6 +19,7 @@ type View = "trips" | "trip" | "stop" | "reminders" | "stops" | "settings" | "ma
 interface Route { view: View; id?: string; from?: View }
 
 const store = new Store();
+store.localOnly = !authConfigured;
 const cal = new CalendarSync(store);
 const geocoder = new Geocoder(store, (s) => store.get("trips", s.tripId)?.state || "");
 const photos = new Photos(store, () => { if (route.view === "stop") render(); if (viewer) openViewer(viewer.stopId, viewer.id); });
@@ -755,10 +756,13 @@ async function boot() {
     await store.connectRemote();
     // Renewal needed right at startup: pass through Microsoft's page now, before any typing starts.
     if (needsReconnect()) { try { if (!sessionStorage.getItem("tripLog.reconnectTried")) { sessionStorage.setItem("tripLog.reconnectTried", "1"); await reconnect(); return; } } catch { /* storage blocked */ } }
-    geocoder.fillMissing();
-    void photos.uploadPending();
-    void contactSync.pushPending();
-    await cal.pullAll();
+    // Only once this device has merged with OneDrive (now, or on a later retry if this pull failed).
+    store.whenTrusted(() => {
+      geocoder.fillMissing();
+      void photos.uploadPending();
+      void contactSync.pushPending();
+      void cal.pullAll();
+    });
     document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") void cal.pullAll(); });
     // Back in signal with the app open: send reminders made offline and place new addresses.
     window.addEventListener("online", () => { void cal.pullAll(); geocoder.fillMissing(); void photos.uploadPending(); void contactSync.pushPending(); });

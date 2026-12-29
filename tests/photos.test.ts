@@ -17,7 +17,7 @@ describe("stop photos", () => {
     });
     URL.createObjectURL = () => "blob:test";
     URL.revokeObjectURL = () => {};
-    const store = new Store();
+    const store = new Store(); store.localOnly = true;
     store.put("stops", "s1", { tripId: "t", name: "B&G Excavation", kind: "", address: "", city: "Tahoe Vista", phone: "", website: "", status: "new", visitedOn: "", contacts: [], notes: [], createdAt: "", updatedAt: "" });
     const photos = new Photos(store, () => {});
     photos.enabled = true;

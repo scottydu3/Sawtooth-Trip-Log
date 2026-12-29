@@ -34,6 +34,21 @@ export class Store {
   private pushing = false;
   private remote = false;
   private listeners = new Set<() => void>();
+  /** True once this device has merged with OneDrive this session (or never syncs). Until then its copy may be months old. */
+  private syncedThisSession = false;
+  private firstSync = new Set<() => void>();
+
+  /**
+   * Background jobs that rewrite records (map pins, calendar read-back, photo and contact
+   * bookkeeping) stamp them with the current time, and the newest stamp wins a merge. Run on a
+   * stale copy, they would make old records look newer than the edits other devices made
+   * (this wiped a trip's updates on 2026-12-29). So they wait until this device has synced.
+   */
+  get trusted() { return this.syncedThisSession || this.localOnly; }
+  /** Set when there's no OneDrive to sync with (no sign-in configured): this device's copy is the only one. */
+  localOnly = false;
+  /** Run fn once this device has synced this session (right away if it already has). */
+  whenTrusted(fn: () => void) { if (this.trusted) fn(); else this.firstSync.add(fn); }
 
   onChange(fn: () => void) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
   private emit() { this.listeners.forEach((f) => f()); }
@@ -94,9 +109,11 @@ export class Store {
         this.etag = r.etag; writeLocal(ETAG_KEY, r.etag);
         this.data = merged; writeLocal(LOCAL_KEY, merged);
         this.emit();
+        this.markSynced();
         if (needPush) { this.dirty = true; await this.push(); } else { this.setDirty(false); this.setSync("synced"); }
       } else {
         this.etag = null;
+        this.markSynced();
         await this.push();
       }
     } catch (e) { this.fail(e); }
@@ -146,6 +163,13 @@ export class Store {
       if (e instanceof GraphError && e.status === 404) return null;
       throw e;
     }
+  }
+
+  private markSynced() {
+    if (this.syncedThisSession) return;
+    this.syncedThisSession = true;
+    const fns = [...this.firstSync]; this.firstSync.clear();
+    fns.forEach((f) => f());
   }
 
   private setDirty(v: boolean) { this.dirty = v; writeLocal(DIRTY_KEY, v); }

@@ -82,7 +82,7 @@ export class Photos {
 
   /** Upload anything taken offline or that failed earlier. */
   async uploadPending() {
-    if (!this.enabled) return;
+    if (!this.enabled || !this.store.trusted) return; // a stale copy must sync first; see Store.trusted
     for (const [sid, s] of this.store.all("stops")) for (const p of s.photos || []) if (!p.uploaded) await this.upload(sid, p.id);
   }
 
